@@ -878,6 +878,7 @@ func serve(args []string) {
 	opencodeUsage := flags.String("opencode-usage", envString("LIMITBREAK_OPENCODE_USAGE", defaultOpencodeURL), "OpenCode Go usage address")
 	homeFlag := flags.String("home", home, "home dir holding the Claude, Codex and Grok logins")
 	credentials := flags.String("credentials", "auto", "auto, keychain or file")
+	primary := flags.String("primary", envString("LIMITBREAK_PRIMARY", ""), "Claude account every request goes on whenever it is not spent (the others are a fallback); empty rotates as before")
 	_ = flags.Parse(args)
 	listener, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", *port))
 	if err != nil {
@@ -901,7 +902,12 @@ func serve(args []string) {
 		grok.refresh = syncer.guard("grok", grok.refresh)
 		go syncer.run()
 	}
-	px := newProxy(newPool(a, *upstream), newPool(codex, *codexUpstream), newPool(grok, *grokUpstream))
+	claudePool := newPool(a, *upstream)
+	claudePool.primary = *primary
+	if *primary != "" {
+		log.Printf("claude primary account: %s", *primary)
+	}
+	px := newProxy(claudePool, newPool(codex, *codexUpstream), newPool(grok, *grokUpstream))
 	px.placeholderLogin = a.managedOnly
 	px.requests = newRequestLog(*homeFlag)
 	opencode := newOpencodeAccounts(*homeFlag, *opencodeUsage)
