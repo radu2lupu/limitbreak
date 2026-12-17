@@ -669,3 +669,121 @@ func TestStatusMarksAHostThatTakesAPlaceholderLogin(t *testing.T) {
 		}
 	}
 }
+
+// With a primary account, every request goes on it while it is usable; while it is spent the others
+// serve, and once its window resets every session goes back to it, a running one included.
+func TestPrimaryTakesEverySessionBackWhenItResets(t *testing.T) {
+	home := makeHome(t, map[string]string{"default": "t-default", "work": "t-work"})
+	acc := newClaudeAccounts(home, credentialsFile, "")
+	acc.claude = ""
+	p := newPool(acc, "http://127.0.0.1:1")
+	p.primary = "work"
+	now := time.Unix(1_800_000_000, 0)
+	p.now = func() time.Time { return now }
+	on := func(session string) string {
+		t.Helper()
+		got := p.current("shared", session)
+		if got == nil {
+			t.Fatalf("%s: no account", session)
+		}
+		return got.ID
+	}
+	if got := on("running"); got != "work" {
+		t.Fatalf("first request = %s, want the primary work", got)
+	}
+	reset := now.Add(72 * time.Hour)
+	if next := p.spend("shared", "work", reset); next == nil || next.ID != defaultID {
+		t.Fatalf("after work is spent the next = %v, want default", next)
+	}
+	if got := on("running"); got != defaultID {
+		t.Fatalf("running = %s while work is spent, want default", got)
+	}
+	if got := on("new"); got != defaultID {
+		t.Fatalf("new = %s while work is spent, want default", got)
+	}
+	now = reset.Add(-time.Minute)
+	if got := on("running"); got != defaultID {
+		t.Fatalf("running = %s before the reset, want default", got)
+	}
+	now = reset.Add(time.Second)
+	if got := on("running"); got != "work" {
+		t.Fatalf("a busy session = %s after the reset, want back on work", got)
+	}
+	if got := on("new"); got != "work" {
+		t.Fatalf("new = %s after the reset, want work", got)
+	}
+}
+
+// Without a primary the pool rotates as before: a spent account's sessions stay where they moved.
+func TestNoPrimaryKeepsTheRotation(t *testing.T) {
+	home := makeHome(t, map[string]string{"default": "t-default", "work": "t-work"})
+	acc := newClaudeAccounts(home, credentialsFile, "")
+	acc.claude = ""
+	p := newPool(acc, "http://127.0.0.1:1")
+	now := time.Unix(1_800_000_000, 0)
+	p.now = func() time.Time { return now }
+	if got := p.current("shared", "s"); got.ID != defaultID {
+		t.Fatalf("first = %s", got.ID)
+	}
+	p.spend("shared", defaultID, now.Add(time.Hour))
+	if got := p.current("shared", "s"); got.ID != "work" {
+		t.Fatalf("after spend = %s", got.ID)
+	}
+	now = now.Add(2 * time.Hour)
+	if got := p.current("shared", "s"); got.ID != "work" {
+		t.Fatalf("without a primary the session moved back to %s", got.ID)
+	}
+}
+
+// End to end through the proxy: the primary's 429 "rejected" is replayed on the fallback, the client
+// sees a 200, and once the reset passes the same session's next request goes on the primary again.
+func TestPrimaryFailsOverAndComesBackThroughTheProxy(t *testing.T) {
+	home := makeHome(t, map[string]string{"default": "t-default", "work": "t-work"})
+	up := newUpstream(t, "t-work") // work is spent until 4000000000
+	server, claude := start(t, home, up)
+	claude.primary = "work"
+	send := func() int {
+		t.Helper()
+		req, _ := http.NewRequest("POST", server.URL+"/v1/messages", strings.NewReader("{}"))
+		req.Header.Set("Authorization", "Bearer claude-own-login")
+		req.Header.Set("X-Claude-Code-Session-Id", "busy")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+	if code := send(); code != 200 {
+		t.Fatalf("status %d, want the fallback's 200", code)
+	}
+	up.mu.Lock()
+	got := strings.Join(up.seen, ",")
+	up.seen = nil
+	up.mu.Unlock()
+	if got != "Bearer t-work,Bearer t-default" {
+		t.Fatalf("tokens %s, want work refused then default", got)
+	}
+	if code := send(); code != 200 {
+		t.Fatal(code)
+	}
+	up.mu.Lock()
+	got = strings.Join(up.seen, ",")
+	up.seen = nil
+	up.unauthorized = nil
+	up.mu.Unlock()
+	if got != "Bearer t-default" {
+		t.Fatalf("while work is spent: %s, want default only (no wasted request on work)", got)
+	}
+	claude.now = func() time.Time { return time.Unix(4000000001, 0) }
+	up.Close()
+	up2 := newUpstream(t) // work has reset: nothing is spent
+	claude.upstream = up2.URL
+	if code := send(); code != 200 {
+		t.Fatal(code)
+	}
+	if got := strings.Join(up2.seen, ","); got != "Bearer t-work" {
+		t.Fatalf("after the reset: %s, want the busy session back on work", got)
+	}
+}

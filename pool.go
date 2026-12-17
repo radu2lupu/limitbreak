@@ -72,6 +72,9 @@ type pool struct {
 	discoveredAt time.Time
 	active       map[string]string
 	spentUntil   map[string]time.Time
+	// primary, when set, is the account every request goes on whenever it is usable, running
+	// sessions included: the others are only a fallback while it is spent (`serve --primary`).
+	primary string
 	// pins are the account each running session is on (see current).
 	pins map[string]sessionPin
 }
@@ -157,6 +160,14 @@ func (p *pool) current(client, session string) *account {
 			}
 		}
 		return nil
+	}
+	if p.primary != "" {
+		if acc := usable(p.primary); acc != nil {
+			if session != "" {
+				p.pin(session, acc.ID, now)
+			}
+			return acc
+		}
 	}
 	pin, pinned := p.pins[session]
 	acc := (*account)(nil)
