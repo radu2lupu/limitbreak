@@ -26,7 +26,8 @@ report() { # what, matches ("file:line:text")
   failed=1
   printf '%s:\n%s\n\n' "$1" "$2" | cut -c1-220
 }
-files() { git grep --untracked -InE "$@"; }
+# One thread: Apple's git garbles -E matches when it greps with several.
+files() { git -c grep.threads=1 grep --untracked -InE "$@"; }
 
 report "Private or Tailscale address" "$(files -io "$address")"
 report "Home-folder path" "$(files -o "$home([^A-Za-z0-9._-]|\$)" | grep -vE "$home_ok")"
