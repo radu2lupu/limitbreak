@@ -16,10 +16,12 @@ failed=0
 octet='[0-9]{1,3}'
 private="(100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])|192\.168|10\.$octet|172\.(1[6-9]|2[0-9]|3[01]))\.$octet\.$octet"
 address="(^|[^0-9.])$private($|[^0-9.]|\.($|[^0-9]))|[a-z0-9-]+\.ts\.net"
+# The ranges themselves (100.64.0.0/10) are public knowledge.
+address_ok='(^|[^0-9.])(100\.64|10\.0|192\.168|172\.16)\.0\.0($|[^0-9])'
 home='/(Users|home)/[A-Za-z0-9._-]+'
 home_ok='/(Users|home)/(user|x|you|me|runner|revisions)([^A-Za-z0-9._-]|$)'
 email='[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}'
-email_ok='@(([a-z0-9-]+\.)*example\.(com|org|net)|users\.noreply\.github\.com|[a-z0-9.-]+\.invalid)$|^(noreply@(anthropic|github)\.com|git@github\.com)$'
+email_ok='@(([a-z0-9-]+\.)*example\.(com|org|net)|users\.noreply\.github\.com|[a-z0-9.-]+\.(invalid|example|test))$|@[1-4]x\.[a-z]+$|^(noreply@(anthropic|github)\.com|git@github\.com)$'
 
 report() { # what, matches ("file:line:text")
   [ -z "$2" ] && return
@@ -29,7 +31,7 @@ report() { # what, matches ("file:line:text")
 # One thread: Apple's git garbles -E matches when it greps with several.
 files() { git -c grep.threads=1 grep --untracked -InE "$@"; }
 
-report "Private or Tailscale address" "$(files -io "$address")"
+report "Private or Tailscale address" "$(files -io "$address" | grep -vE "$address_ok")"
 report "Home-folder path" "$(files -o "$home([^A-Za-z0-9._-]|\$)" | grep -vE "$home_ok")"
 report "Email address" "$(files -o "$email" | while IFS= read -r hit; do
   printf '%s\n' "${hit#*:*:}" | grep -qiE "$email_ok" || printf '%s\n' "$hit"
