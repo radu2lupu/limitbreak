@@ -1,0 +1,3 @@
+#!/bin/sh
+# land runs this on a lane before it merges.
+scripts/lint-personal-details.sh && go vet ./...

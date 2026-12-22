@@ -1,6 +1,12 @@
 name: ci
 on: [push, pull_request]
 jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: No personal details
+        run: scripts/lint-personal-details.sh
   test:
     strategy:
       matrix:
