@@ -41,7 +41,7 @@ It does the same for Codex on ChatGPT sign-ins, see [Codex](#codex), and for Gro
 - A token is kept in memory until it ends, so a request does not ask the Keychain for it and a Keychain that briefly fails (another process's authorization dialog, a lock) does not bench the account. An expired token is refreshed by running one tiny `claude -p` under that account's directory, so Claude Code stays the only thing that refreshes a login.
 - If no account can serve a request, it passes through with Claude Code's own login: never worse than no proxy.
 - Only a window rejection (`429` with `anthropic-ratelimit-unified-status: rejected`) switches accounts. Ordinary rate limits go back to Claude unchanged.
-- A running session stays on the account it is on until that account is spent: the prompt cache is per account, and a move re-sends its whole context as a cache write. When the client's active account changes, only new sessions (and sessions idle for over an hour, whose cache has expired) take the new one.
+- A running session stays on the account it is on until that account is spent (unless a [main account](#a-main-account) is set, which takes its sessions back when it resets): the prompt cache is per account, and a move re-sends its whole context as a cache write. When the client's active account changes, only new sessions (and sessions idle for over an hour, whose cache has expired) take the new one.
 - Every prompt-cache breakpoint in a Claude request is sent with a 1-hour lifetime (`"ttl":"1h"`), so a pause of more than 5 minutes does not re-write the context. Claude Code already does this for a subscription's main conversation, not for subagents and background requests. Nothing else in the request changes.
 
 ## Install
@@ -61,6 +61,22 @@ source "$HOME/.local/bin/limitbreak-shell.sh"
 ```
 
 That defines a `claude` function that points Claude Code at the proxy when it is running and runs plain `claude` when it is not. Use `./install.sh --binary <prebuilt>` on a host without Go.
+
+## A main account
+
+By default accounts take turns: when one is spent, its sessions move to the next and stay there. To prefer one Claude account instead:
+
+```sh
+limitbreak primary work      # use "work" whenever it is not spent; the others are only a fallback
+limitbreak primary           # show the main account
+limitbreak primary --clear   # back to taking turns
+```
+
+When the main account is spent, requests go to the others; once it resets, every session goes back to it, running ones included (each re-sends its context once, as a cache write). The name is kept in `~/.config/limitbreak/primary`, so it survives restarts and reinstalls, and the running service picks a change up within 30 seconds. `limitbreak serve --primary <name>` or `LIMITBREAK_PRIMARY` overrides the file for a proxy you start yourself.
+
+An unknown name, or a second sign-in to a subscription already listed, is refused. If the main account stops being usable that way later (removed, say), the accounts take turns and both the log and `limitbreak list` say why.
+
+Picking another account for one client (`PUT /_c/<client>/_active`, see [Options](#options)) still works: that client's new sessions use it until it is spent, then the client returns to the main account. Picking the main account ends it sooner.
 
 ## Add accounts
 
@@ -193,14 +209,14 @@ Other providers OpenCode holds keys for (OpenRouter, say) are not listed. Each a
 
 ## Options
 
-`limitbreak serve --port 48617 --upstream https://api.anthropic.com --codex-upstream https://chatgpt.com --grok-upstream https://cli-chat-proxy.grok.com --opencode-usage https://opencode.ai/zen/go/v1/usage --home ~ --credentials auto|keychain|file`
+`limitbreak serve --port 48617 --upstream https://api.anthropic.com --codex-upstream https://chatgpt.com --grok-upstream https://cli-chat-proxy.grok.com --opencode-usage https://opencode.ai/zen/go/v1/usage --home ~ --credentials auto|keychain|file --primary <name>`
 
 A request path may begin with `/_c/<client>/` to give a client (an agent, a tool) its own active account; the prefix is stripped before forwarding. `/backend-api/…` paths are Codex's, `/grok/…` paths Grok's (the `/grok` comes off too), everything else Claude's.
 
 Loopback API for apps that show accounts (JSON; fields are only ever added):
 
-- `GET /_status`: every account with `id`, `provider` (`claude`, `codex` or `grok`), `email`, `label` (the name to show: the email, else the id), `plan` (`max`, `plus`, … or empty), `spentUntil` (unix seconds or null), `activeFor` (client names), `authEnds` (unix seconds or null), `tokenEnds` (unix seconds or null; the access token of a Grok account), `shared` (true on a Grok login synced through Coffer, see [Logins from Coffer](#logins-from-coffer)), `windows` and, for Claude, `usage` (the stored usage values by name, such as `seven_day_utilization`, each with `value` and `observed`). `windows` is the same for every provider: `[{"id":"five_hour","label":"5h","usedPercent":42,"resetsAt":1800000000,"windowMinutes":300,"observed":1799990000}]` (Codex: `primary`, `secondary`; Grok: `weekly`, its billing period; times in unix seconds, `resetsAt` may be null). No token is ever in it.
-- `PUT /_c/<client>/_active` with `{"provider":"codex","id":"work"}` (`provider` defaults to `claude`): that client's next request for that provider goes to `work` (it still moves on when `work` is spent; sessions already running stay where they are). The active account is per client per provider. `404` for an unknown provider or id. Replies with the status list.
+- `GET /_status`: every account with `id`, `provider` (`claude`, `codex` or `grok`), `email`, `label` (the name to show: the email, else the id), `plan` (`max`, `plus`, … or empty), `spentUntil` (unix seconds or null), `activeFor` (client names), `authEnds` (unix seconds or null), `tokenEnds` (unix seconds or null; the access token of a Grok account), `primary` (true on the [main account](#a-main-account), else absent), `shared` (true on a Grok login synced through Coffer, see [Logins from Coffer](#logins-from-coffer)), `windows` and, for Claude, `usage` (the stored usage values by name, such as `seven_day_utilization`, each with `value` and `observed`). `windows` is the same for every provider: `[{"id":"five_hour","label":"5h","usedPercent":42,"resetsAt":1800000000,"windowMinutes":300,"observed":1799990000}]` (Codex: `primary`, `secondary`; Grok: `weekly`, its billing period; times in unix seconds, `resetsAt` may be null). No token is ever in it.
+- `PUT /_c/<client>/_active` with `{"provider":"codex","id":"work"}` (`provider` defaults to `claude`): that client's next request for that provider goes to `work` (it still moves on when `work` is spent; sessions already running stay where they are; it wins over a [main account](#a-main-account) until `work` is spent). The active account is per client per provider. `404` for an unknown provider or id. Replies with the status list.
 
 For apps, `add` and `remove` speak JSON, one event per line on stdout:
 

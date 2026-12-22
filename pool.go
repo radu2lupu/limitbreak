@@ -73,8 +73,15 @@ type pool struct {
 	active       map[string]string
 	spentUntil   map[string]time.Time
 	// primary, when set, is the account every request goes on whenever it is usable, running
-	// sessions included: the others are only a fallback while it is spent (`serve --primary`).
+	// sessions included: the others are only a fallback while it is spent (see primary.go).
 	primary string
+	// primarySource, when set, says which account is the primary; asked at every discovery.
+	primarySource func() string
+	// primaryNote is what was last logged about the primary, so it is logged once.
+	primaryNote string
+	// chosen are the clients whose active account was picked by hand (setActive) while a primary
+	// was set: the pick wins over the primary until that account is spent.
+	chosen map[string]bool
 	// pins are the account each running session is on (see current).
 	pins map[string]sessionPin
 }
@@ -87,7 +94,7 @@ type sessionPin struct {
 
 func newPool(p provider, upstream string) *pool {
 	return &pool{provider: p, upstream: strings.TrimRight(upstream, "/"), now: time.Now,
-		active: map[string]string{}, spentUntil: map[string]time.Time{}, pins: map[string]sessionPin{}}
+		active: map[string]string{}, spentUntil: map[string]time.Time{}, chosen: map[string]bool{}, pins: map[string]sessionPin{}}
 }
 
 // list is the provider's accounts, read again at most every discoveryInterval.
@@ -100,7 +107,14 @@ func (p *pool) list() []account {
 	}
 	p.mu.Unlock()
 	found := p.provider.list()
+	primary := ""
+	if p.primarySource != nil {
+		primary = p.primarySource()
+	}
 	p.mu.Lock()
+	if p.primarySource != nil {
+		p.setPrimary(primary, found)
+	}
 	p.discovered, p.discoveredAt = found, p.now()
 	p.mu.Unlock()
 	return append([]account(nil), found...)
@@ -144,7 +158,8 @@ func sameAs(list []account) map[string]string {
 // current is the account a request goes out on; nil when none is signed in or all are spent. A
 // running session (its id non-empty, seen within pinIdle) stays on the account it was on until that
 // one is spent, because the prompt cache is per account and a move re-writes its whole context. A new
-// or idle session takes the client's active account, moving on from a spent one.
+// or idle session takes the client's active account, moving on from a spent one. With a primary set,
+// every session goes on it whenever it is usable, unless the client's account was picked by hand.
 func (p *pool) current(client, session string) *account {
 	list := rotation(p.list())
 	if len(list) == 0 {
@@ -161,13 +176,16 @@ func (p *pool) current(client, session string) *account {
 		}
 		return nil
 	}
-	if p.primary != "" {
-		if acc := usable(p.primary); acc != nil {
-			if session != "" {
-				p.pin(session, acc.ID, now)
-			}
-			return acc
+	if acc := p.primaryFor(client, list, now); acc != nil {
+		if p.active[client] != acc.ID {
+			p.active[client] = acc.ID
+			p.logSet(client, acc.ID)
 		}
+		delete(p.chosen, client)
+		if session != "" {
+			p.pin(session, acc.ID, now)
+		}
+		return acc
 	}
 	pin, pinned := p.pins[session]
 	acc := (*account)(nil)
@@ -179,6 +197,7 @@ func (p *pool) current(client, session string) *account {
 		if acc = usable(want); acc == nil {
 			if acc = nextAccount(list, want, p.spentUntil, now); acc != nil {
 				p.active[client] = acc.ID
+				delete(p.chosen, client)
 			}
 		}
 	}
@@ -211,9 +230,15 @@ func (p *pool) spend(client, id string, until time.Time) *account {
 	} else {
 		p.spentUntil[id] = now.Add(fallbackExhaustion)
 	}
-	usable := nextAccount(list, id, p.spentUntil, now)
+	usable := p.preferred(client, list, now)
+	if usable == nil {
+		usable = nextAccount(list, id, p.spentUntil, now)
+	}
 	next := "none (the client's own login answers)"
 	if usable != nil {
+		if usable.ID != p.active[client] {
+			delete(p.chosen, client) // the account picked by hand is spent: the pick is over
+		}
 		p.active[client] = usable.ID
 		next = usable.ID
 	}
@@ -228,12 +253,22 @@ func (p *pool) setActive(client, id string) bool {
 		if acc.ID == id {
 			p.mu.Lock()
 			p.active[client] = id
+			if p.primary != "" && id != p.primary {
+				p.chosen[client] = true
+			} else {
+				delete(p.chosen, client)
+			}
 			p.mu.Unlock()
-			log.Printf("client %s set to %s account %s", client, p.provider.name(), id)
+			p.logSet(client, id)
 			return true
 		}
 	}
 	return false
+}
+
+// logSet logs a client's move to an account; `backfill` reads these lines (setLine).
+func (p *pool) logSet(client, id string) {
+	log.Printf("client %s set to %s account %s", client, p.provider.name(), id)
 }
 
 type accountStatus struct {
@@ -257,6 +292,8 @@ type accountStatus struct {
 	SameAs string `json:"sameAs,omitempty"`
 	// Shared is a login copied from another Mac: usable while TokenEnds is in the future.
 	Shared bool `json:"shared,omitempty"`
+	// Primary is the main account: requests go on it whenever it is not spent (see primary.go).
+	Primary bool `json:"primary,omitempty"`
 	// TokenEnds is when the account's access token ends (unix seconds; Grok); null when unknown.
 	TokenEnds *int64 `json:"tokenEnds"`
 }
@@ -267,6 +304,14 @@ func (p *pool) status() []accountStatus {
 	p.mu.Lock()
 	now := p.now()
 	out := []accountStatus{}
+	rotated := rotation(list)
+	active := map[string]string{}
+	for client, id := range p.active {
+		active[client] = id
+		if acc := p.primaryFor(client, rotated, now); acc != nil {
+			active[client] = acc.ID // where its next request goes, even before one is made
+		}
+	}
 	for _, acc := range list {
 		s := accountStatus{ID: acc.ID, Provider: p.provider.name(), Email: acc.Email, Label: accountLabel(acc), Plan: acc.Plan,
 			ActiveFor: []string{}, Windows: []usageWindow{}}
@@ -279,13 +324,14 @@ func (p *pool) status() []accountStatus {
 			unix := acc.AuthEnds.Unix()
 			s.AuthEnds = &unix
 		}
-		for client, id := range p.active {
+		for client, id := range active {
 			if id == acc.ID {
 				s.ActiveFor = append(s.ActiveFor, client)
 			}
 		}
 		sort.Strings(s.ActiveFor)
 		s.Shared = acc.Shared
+		s.Primary = acc.ID == p.primary && s.SameAs == ""
 		if !acc.TokenEnds.IsZero() {
 			unix := acc.TokenEnds.Unix()
 			s.TokenEnds = &unix

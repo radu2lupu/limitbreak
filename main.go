@@ -746,8 +746,8 @@ func (p *proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 // serveActive answers `PUT /_c/<client>/_active` with `{"provider":"codex","id":"<account id>"}`
 // (provider defaults to the first pool's, "claude"): the client's active account for that provider
-// becomes that one for its new sessions (running ones stay on theirs; see pool.current), and it still
-// moves on when that account is spent. 404 for an unknown provider or id.
+// becomes that one for its new sessions (running ones stay on theirs; see pool.current), a primary
+// account notwithstanding, and it still moves on when that account is spent. 404 for an unknown provider or id.
 func (p *proxy) serveActive(w http.ResponseWriter, r *http.Request, client string) {
 	if r.Method != http.MethodPut {
 		w.Header().Set("Allow", http.MethodPut)
@@ -878,7 +878,7 @@ func serve(args []string) {
 	opencodeUsage := flags.String("opencode-usage", envString("LIMITBREAK_OPENCODE_USAGE", defaultOpencodeURL), "OpenCode Go usage address")
 	homeFlag := flags.String("home", home, "home dir holding the Claude, Codex and Grok logins")
 	credentials := flags.String("credentials", "auto", "auto, keychain or file")
-	primary := flags.String("primary", envString("LIMITBREAK_PRIMARY", ""), "Claude account every request goes on whenever it is not spent (the others are a fallback); empty rotates as before")
+	primary := flags.String("primary", envString("LIMITBREAK_PRIMARY", ""), "Claude account every request goes on whenever it is not spent (the others are a fallback); empty uses the one `limitbreak primary` saved, if any")
 	_ = flags.Parse(args)
 	listener, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", *port))
 	if err != nil {
@@ -903,10 +903,8 @@ func serve(args []string) {
 		go syncer.run()
 	}
 	claudePool := newPool(a, *upstream)
-	claudePool.primary = *primary
-	if *primary != "" {
-		log.Printf("claude primary account: %s", *primary)
-	}
+	claudePool.primarySource = func() string { return primaryAccount(*homeFlag, *primary) }
+	claudePool.list() // logs the primary account, or what is wrong with it, now
 	px := newProxy(claudePool, newPool(codex, *codexUpstream), newPool(grok, *grokUpstream))
 	px.placeholderLogin = a.managedOnly
 	px.requests = newRequestLog(*homeFlag)

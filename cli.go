@@ -21,6 +21,9 @@ import (
 const usage = `limitbreak [serve flags]        run the proxy (default)
 limitbreak add [name]           sign in a new account (opens the browser)
 limitbreak list                 show the accounts and when each one's login ends
+limitbreak primary [name|--clear]
+                                make a Claude account the main one: used whenever it is not spent, the
+                                others only as a fallback (no name: show it; --clear: rotate again)
 limitbreak renew [name...] [--all]
                                 give accounts a 1-year token (one browser authorization each)
 limitbreak share [name...] [--provider claude|codex|grok]
@@ -72,6 +75,9 @@ func runCommand(command string, args []string) int {
 		err = runVideo(os.Stdout)
 	case "list":
 		listAccounts(logins, os.Stdout)
+		showPrimary(home, os.Stdout)
+	case "primary":
+		err = primaryCommand(home, args, os.Stdout)
 	case "blame":
 		err = blameCommand(home, args, os.Stdout)
 	case "backfill":
